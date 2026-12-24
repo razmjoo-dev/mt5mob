@@ -1,0 +1,806 @@
+//+------------------------------------------------------------------+
+//|                                              HoshdarBox.mq5      |
+//|   Multi-TF (M1/M3/M5/M30) + Panel + Per-TF Colors + Scroll Panel |
+//+------------------------------------------------------------------+
+#property copyright "Converted from Pine Script"
+#property version   "2.30"
+#property indicator_chart_window
+#property indicator_buffers 5
+#property indicator_plots   1
+#property indicator_type1   DRAW_COLOR_CANDLES
+#property indicator_color1  clrWhite, clrGray
+#property indicator_style1  STYLE_SOLID
+#property indicator_width1  1
+#property indicator_label1  "Hoshdar"
+
+//--- Inputs
+input group "=== Candle Matrix Settings ==="
+input int      InpSmoother     = 5;
+input double   InpOB           = 200.0;
+input double   InpOS           = -200.0;
+input bool     InpShowShapes   = true;
+input bool     InpColorCandles = true;
+
+input group "=== Box Settings ==="
+input bool     InpShowBox       = true;
+input int      InpBoxFillTransp = 80;
+input bool     InpUseDist       = true;
+input double   InpDistPips      = 500.0;
+input int      InpMaxBoxes      = 500;
+input bool     InpMidShow       = true;
+input color    InpFadeFillColor = clrNONE;
+input int      InpFadeTransp    = 40;
+input string   InpObjPrefix     = "Hosh_";
+
+input group "=== Multi-Timeframe Boxes ==="
+input bool     InpTF_M1_Enabled  = true;
+input bool     InpTF_M3_Enabled  = true;
+input bool     InpTF_M5_Enabled  = true;
+input bool     InpTF_M30_Enabled = true;
+
+input group "=== Per-TF Colors ==="
+input color    InpM1Color  = clrDodgerBlue;
+input color    InpM3Color  = clrLime;
+input color    InpM5Color  = clrGold;
+input color    InpM30Color = clrRed;
+
+input group "=== Control Panel (TF) ==="
+input bool     InpShowPanel     = true;
+input int      InpPanelX        = 10;
+input int      InpPanelY        = 30;
+input int      InpPanelWidth    = 130;
+input color    InpPanelBgColor  = clrBlack;
+input color    InpPanelTextCol  = clrWhite;
+
+input group "=== Scroll Panel ==="
+input bool     InpShowScrollPanel = true;
+input int      InpScrollBars      = 10;
+input int      InpScrollPanelX    = 10;
+input int      InpScrollPanelY    = 160;
+input int      InpScrollPanelW    = 130;
+input int      InpScrollPanelH    = 68;
+input color    InpScrollBgColor   = clrBlack;
+input color    InpScrollBtnColor  = C'65,65,65';
+input color    InpScrollTextColor = clrWhite;
+
+//--- Buffers
+double CandleOpen[], CandleHigh[], CandleLow[], CandleClose[], CandleColor[];
+
+//--- Current chart up/down
+double upArr[], downArr[];
+
+//--- Structures
+struct BoxInfo {
+   string boxName;
+   string midName;
+   double top;
+   double bot;
+   bool   live;
+};
+
+struct TFContext {
+   ENUM_TIMEFRAMES tf;
+   string tfTag;
+   color  tfColor;
+   bool   enabled;
+   string panelBtnName;
+   bool   inCluster;
+   datetime startTime;
+   double hi;
+   double lo;
+   BoxInfo boxes[];
+};
+
+TFContext tfCtx[4];
+int       tfCount = 4;
+datetime  lastBarTimeTF[4];
+double    cmb_distance = 0;
+
+//--- Scroll panel object names (initialized in OnInit)
+string SCROLL_BG_NAME, SCROLL_BACK_NAME, SCROLL_FWD_NAME, SCROLL_FREE_NAME;
+
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   SetIndexBuffer(0, CandleOpen,  INDICATOR_DATA);
+   SetIndexBuffer(1, CandleHigh,  INDICATOR_DATA);
+   SetIndexBuffer(2, CandleLow,   INDICATOR_DATA);
+   SetIndexBuffer(3, CandleClose, INDICATOR_DATA);
+   SetIndexBuffer(4, CandleColor, INDICATOR_COLOR_INDEX);
+
+   ArraySetAsSeries(CandleOpen,  true);
+   ArraySetAsSeries(CandleHigh,  true);
+   ArraySetAsSeries(CandleLow,   true);
+   ArraySetAsSeries(CandleClose, true);
+   ArraySetAsSeries(CandleColor, true);
+
+   IndicatorSetString(INDICATOR_SHORTNAME, "Hoshdar Box MTF");
+   PlotIndexSetInteger(0, PLOT_DRAW_BEGIN, InpSmoother * 3);
+
+   cmb_distance = InpDistPips * _Point * 10.0;
+
+   // Setup TF contexts
+   tfCtx[0].tf = PERIOD_M1;  tfCtx[0].tfTag = "M1";  tfCtx[0].tfColor = InpM1Color;  tfCtx[0].enabled = InpTF_M1_Enabled;
+   tfCtx[1].tf = PERIOD_M3;  tfCtx[1].tfTag = "M3";  tfCtx[1].tfColor = InpM3Color;  tfCtx[1].enabled = InpTF_M3_Enabled;
+   tfCtx[2].tf = PERIOD_M5;  tfCtx[2].tfTag = "M5";  tfCtx[2].tfColor = InpM5Color;  tfCtx[2].enabled = InpTF_M5_Enabled;
+   tfCtx[3].tf = PERIOD_M30; tfCtx[3].tfTag = "M30"; tfCtx[3].tfColor = InpM30Color; tfCtx[3].enabled = InpTF_M30_Enabled;
+
+   for(int i = 0; i < tfCount; i++) {
+      tfCtx[i].panelBtnName = InpObjPrefix + "panel_" + tfCtx[i].tfTag;
+      tfCtx[i].inCluster = false;
+      tfCtx[i].startTime = 0;
+      tfCtx[i].hi = 0;
+      tfCtx[i].lo = 0;
+      lastBarTimeTF[i] = 0;
+      ArrayResize(tfCtx[i].boxes, 0);
+   }
+
+   // Scroll panel object names
+   SCROLL_BG_NAME   = InpObjPrefix + "scroll_bg";
+   SCROLL_BACK_NAME = InpObjPrefix + "scroll_back";
+   SCROLL_FWD_NAME  = InpObjPrefix + "scroll_fwd";
+   SCROLL_FREE_NAME = InpObjPrefix + "scroll_free";
+
+   CleanupAllObjects();
+   if(InpShowPanel) CreatePanel();
+   if(InpShowScrollPanel) CreateScrollPanel();
+
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason) { CleanupAllObjects(); }
+
+//+------------------------------------------------------------------+
+void CleanupAllObjects()
+{
+   int total = ObjectsTotal(0, -1, -1);
+   for(int i = total - 1; i >= 0; i--) {
+      string nm = ObjectName(0, i, -1, -1);
+      if(StringFind(nm, InpObjPrefix) == 0) ObjectDelete(0, nm);
+   }
+   for(int i = 0; i < tfCount; i++) {
+      ArrayResize(tfCtx[i].boxes, 0);
+      tfCtx[i].inCluster = false;
+      lastBarTimeTF[i] = 0;
+   }
+}
+
+//+------------------------------------------------------------------+
+color BlendColor(color c, int transpPct)
+{
+   long bgLong = ChartGetInteger(0, CHART_COLOR_BACKGROUND);
+   color bg = (color)bgLong;
+   double t = (double)transpPct / 100.0;
+   int fr = (int)(c & 0xFF);
+   int fg = (int)((c >> 8) & 0xFF);
+   int fb = (int)((c >> 16) & 0xFF);
+   int br = (int)(bg & 0xFF);
+   int bgg = (int)((bg >> 8) & 0xFF);
+   int bb = (int)((bg >> 16) & 0xFF);
+   int r = (int)(fr * (1.0 - t) + br * t);
+   int g = (int)(fg * (1.0 - t) + bgg * t);
+   int b = (int)(fb * (1.0 - t) + bb * t);
+   return (color)(r | (g << 8) | (b << 16));
+}
+
+//+------------------------------------------------------------------+
+//| TF Panel                                                         |
+//+------------------------------------------------------------------+
+void CreatePanel()
+{
+   int btnHeight = 26;
+   int btnGap = 2;
+   int panelH = 10 + tfCount * (btnHeight + btnGap);
+
+   string bgName = InpObjPrefix + "panel_bg";
+   ObjectCreate(0, bgName, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, bgName, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, bgName, OBJPROP_XDISTANCE, InpPanelX);
+   ObjectSetInteger(0, bgName, OBJPROP_YDISTANCE, InpPanelY);
+   ObjectSetInteger(0, bgName, OBJPROP_XSIZE, InpPanelWidth + 10);
+   ObjectSetInteger(0, bgName, OBJPROP_YSIZE, panelH);
+   ObjectSetInteger(0, bgName, OBJPROP_BGCOLOR, InpPanelBgColor);
+   ObjectSetInteger(0, bgName, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, bgName, OBJPROP_COLOR, clrGray);
+   ObjectSetInteger(0, bgName, OBJPROP_BACK, false);
+   ObjectSetInteger(0, bgName, OBJPROP_SELECTABLE, false);
+   ObjectSetInteger(0, bgName, OBJPROP_HIDDEN, true);
+
+   for(int i = 0; i < tfCount; i++) {
+      string name = tfCtx[i].panelBtnName;
+      ObjectCreate(0, name, OBJ_BUTTON, 0, 0, 0);
+      ObjectSetInteger(0, name, OBJPROP_CORNER, CORNER_LEFT_UPPER);
+      ObjectSetInteger(0, name, OBJPROP_XDISTANCE, InpPanelX + 5);
+      ObjectSetInteger(0, name, OBJPROP_YDISTANCE, InpPanelY + 5 + i * (btnHeight + btnGap));
+      ObjectSetInteger(0, name, OBJPROP_XSIZE, InpPanelWidth);
+      ObjectSetInteger(0, name, OBJPROP_YSIZE, btnHeight);
+      ObjectSetInteger(0, name, OBJPROP_FONTSIZE, 10);
+      ObjectSetInteger(0, name, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, name, OBJPROP_HIDDEN, true);
+      UpdatePanelButton(i);
+   }
+}
+
+//+------------------------------------------------------------------+
+void UpdatePanelButton(int idx)
+{
+   string name = tfCtx[idx].panelBtnName;
+   if(tfCtx[idx].enabled) {
+      ObjectSetString(0, name, OBJPROP_TEXT, "TF " + tfCtx[idx].tfTag + "  [ON]");
+      ObjectSetInteger(0, name, OBJPROP_BGCOLOR, tfCtx[idx].tfColor);
+      ObjectSetInteger(0, name, OBJPROP_COLOR, clrWhite);
+   } else {
+      ObjectSetString(0, name, OBJPROP_TEXT, "TF " + tfCtx[idx].tfTag + "  [OFF]");
+      ObjectSetInteger(0, name, OBJPROP_BGCOLOR, clrDarkSlateGray);
+      ObjectSetInteger(0, name, OBJPROP_COLOR, clrLightGray);
+   }
+   ObjectSetInteger(0, name, OBJPROP_STATE, false);
+}
+
+//+------------------------------------------------------------------+
+//| Scroll Panel                                                     |
+//+------------------------------------------------------------------+
+void CreateScrollPanel()
+{
+   int btnH = 26;
+   int btnGap = 2;
+   int btnW = (InpScrollPanelW - 15) / 2;
+   int row1Y = InpScrollPanelY + 5;
+   int row2Y = row1Y + btnH + btnGap;
+
+   // Background
+   ObjectCreate(0, SCROLL_BG_NAME, OBJ_RECTANGLE_LABEL, 0, 0, 0);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_XDISTANCE, InpScrollPanelX);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_YDISTANCE, InpScrollPanelY);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_XSIZE,     InpScrollPanelW);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_YSIZE,     InpScrollPanelH);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_BGCOLOR,   InpScrollBgColor);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_COLOR,     clrDimGray);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_BORDER_TYPE, BORDER_FLAT);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_CORNER,    CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_BACK,      false);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_HIDDEN,    true);
+   ObjectSetInteger(0, SCROLL_BG_NAME, OBJPROP_ZORDER,    0);
+
+   // Back button
+   ObjectCreate(0, SCROLL_BACK_NAME, OBJ_BUTTON, 0, 0, 0);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_XDISTANCE, InpScrollPanelX + 5);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_YDISTANCE, row1Y);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_XSIZE,     btnW);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_YSIZE,     btnH);
+   ObjectSetString (0, SCROLL_BACK_NAME, OBJPROP_TEXT,      "◄");
+   ObjectSetString (0, SCROLL_BACK_NAME, OBJPROP_FONT,      "Arial");
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_FONTSIZE,  10);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_COLOR,     InpScrollTextColor);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_BGCOLOR,   InpScrollBtnColor);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_BORDER_COLOR, clrGray);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_CORNER,    CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_STATE,     false);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_HIDDEN,    true);
+   ObjectSetInteger(0, SCROLL_BACK_NAME, OBJPROP_ZORDER,    1);
+
+   // Forward button
+   ObjectCreate(0, SCROLL_FWD_NAME, OBJ_BUTTON, 0, 0, 0);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_XDISTANCE, InpScrollPanelX + 5 + btnW + 5);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_YDISTANCE, row1Y);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_XSIZE,     btnW);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_YSIZE,     btnH);
+   ObjectSetString (0, SCROLL_FWD_NAME, OBJPROP_TEXT,      "►");
+   ObjectSetString (0, SCROLL_FWD_NAME, OBJPROP_FONT,      "Arial");
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_FONTSIZE,  10);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_COLOR,     InpScrollTextColor);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_BGCOLOR,   InpScrollBtnColor);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_BORDER_COLOR, clrGray);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_CORNER,    CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_STATE,     false);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_HIDDEN,    true);
+   ObjectSetInteger(0, SCROLL_FWD_NAME, OBJPROP_ZORDER,    1);
+
+   // Free scroll toggle button
+   ObjectCreate(0, SCROLL_FREE_NAME, OBJ_BUTTON, 0, 0, 0);
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_XDISTANCE, InpScrollPanelX + 5);
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_YDISTANCE, row2Y);
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_XSIZE,     InpScrollPanelW - 10);
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_YSIZE,     btnH);
+   ObjectSetString (0, SCROLL_FREE_NAME, OBJPROP_FONT,      "Arial");
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_FONTSIZE,  9);
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_BORDER_COLOR, clrGray);
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_CORNER,    CORNER_LEFT_UPPER);
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_STATE,     false);
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_HIDDEN,    true);
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_ZORDER,    1);
+
+   UpdateFreeButton();
+   ChartRedraw();
+}
+
+//+------------------------------------------------------------------+
+void UpdateFreeButton()
+{
+   bool autoscroll = (ChartGetInteger(0, CHART_AUTOSCROLL) != 0);
+   bool freeMode = !autoscroll;
+
+   if(freeMode) {
+      ObjectSetString(0, SCROLL_FREE_NAME, OBJPROP_TEXT, "Free Scroll: ON");
+      ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_BGCOLOR, clrDarkGreen);
+      ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_COLOR, clrWhite);
+   } else {
+      ObjectSetString(0, SCROLL_FREE_NAME, OBJPROP_TEXT, "Free Scroll: OFF");
+      ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_BGCOLOR, InpScrollBtnColor);
+      ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_COLOR, InpScrollTextColor);
+   }
+   ObjectSetInteger(0, SCROLL_FREE_NAME, OBJPROP_STATE, false);
+}
+
+//+------------------------------------------------------------------+
+void SetFreeScroll(bool free)
+{
+   if(free) {
+      ChartSetInteger(0, CHART_AUTOSCROLL, false);
+      ChartSetInteger(0, CHART_MOUSE_SCROLL, true);
+   } else {
+      ChartSetInteger(0, CHART_AUTOSCROLL, true);
+   }
+   UpdateFreeButton();
+}
+
+//+------------------------------------------------------------------+
+void OnChartEvent(const int id, const long &lparam, const double &dparam, const string &sparam)
+{
+   if(id != CHARTEVENT_OBJECT_CLICK) return;
+
+   // --- Scroll panel handling ---
+   if(InpShowScrollPanel) {
+      if(sparam == SCROLL_BACK_NAME) {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         SetFreeScroll(true); // make chart free so it doesn't snap back
+         ChartNavigate(0, CHART_CURRENT_POS, -InpScrollBars); // back = older bars
+         ChartRedraw();
+         return;
+      }
+      if(sparam == SCROLL_FWD_NAME) {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         SetFreeScroll(true);
+         ChartNavigate(0, CHART_CURRENT_POS, InpScrollBars); // forward = newer bars
+         ChartRedraw();
+         return;
+      }
+      if(sparam == SCROLL_FREE_NAME) {
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         bool curAuto = (ChartGetInteger(0, CHART_AUTOSCROLL) != 0);
+         // If currently auto (curAuto=true) -> switch to free (free=true)
+         // If currently free (curAuto=false) -> switch to auto (free=false)
+         SetFreeScroll(curAuto);
+         ChartRedraw();
+         return;
+      }
+   }
+
+   // --- TF panel handling ---
+   for(int i = 0; i < tfCount; i++) {
+      if(sparam == tfCtx[i].panelBtnName) {
+         tfCtx[i].enabled = !tfCtx[i].enabled;
+         ObjectSetInteger(0, sparam, OBJPROP_STATE, false);
+         UpdatePanelButton(i);
+         if(tfCtx[i].enabled) {
+            lastBarTimeTF[i] = 0;         // force full rescan
+            ProcessTimeframeTF(i);
+         } else {
+            ClearTFBoxes(i);
+         }
+         ChartRedraw();
+         return;
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+void ClearTFBoxes(int tfIdx)
+{
+   string prefix = InpObjPrefix + tfCtx[tfIdx].tfTag + "_";
+   int total = ObjectsTotal(0, -1, -1);
+   for(int i = total - 1; i >= 0; i--) {
+      string nm = ObjectName(0, i, -1, -1);
+      if(StringFind(nm, prefix) == 0) ObjectDelete(0, nm);
+   }
+   ArrayResize(tfCtx[tfIdx].boxes, 0);
+   tfCtx[tfIdx].inCluster = false;
+   tfCtx[tfIdx].startTime = 0;
+   lastBarTimeTF[tfIdx] = 0;
+}
+
+//+------------------------------------------------------------------+
+void RemoveTFBoxAtIndex(int tfIdx, int idx)
+{
+   int n = ArraySize(tfCtx[tfIdx].boxes);
+   if(idx < 0 || idx >= n) return;
+   ObjectDelete(0, tfCtx[tfIdx].boxes[idx].boxName);
+   if(tfCtx[tfIdx].boxes[idx].midName != "")
+      ObjectDelete(0, tfCtx[tfIdx].boxes[idx].midName);
+   for(int k = idx; k < n - 1; k++)
+      tfCtx[tfIdx].boxes[k] = tfCtx[tfIdx].boxes[k + 1];
+   ArrayResize(tfCtx[tfIdx].boxes, n - 1);
+}
+
+//+------------------------------------------------------------------+
+void FadeTFBox(int tfIdx, int idx)
+{
+   int n = ArraySize(tfCtx[tfIdx].boxes);
+   if(idx < 0 || idx >= n) return;
+
+   color boxCol = tfCtx[tfIdx].tfColor;
+
+   if(InpFadeFillColor == clrNONE) {
+      ObjectSetInteger(0, tfCtx[tfIdx].boxes[idx].boxName, OBJPROP_FILL, false);
+   } else {
+      ObjectSetInteger(0, tfCtx[tfIdx].boxes[idx].boxName, OBJPROP_BGCOLOR,
+                       BlendColor(InpFadeFillColor, 60));
+   }
+   ObjectSetInteger(0, tfCtx[tfIdx].boxes[idx].boxName, OBJPROP_COLOR,
+                    BlendColor(boxCol, InpFadeTransp));
+   if(tfCtx[tfIdx].boxes[idx].midName != "") {
+      ObjectSetInteger(0, tfCtx[tfIdx].boxes[idx].midName, OBJPROP_COLOR,
+                       BlendColor(boxCol, InpFadeTransp));
+   }
+   tfCtx[tfIdx].boxes[idx].live = false;
+}
+
+//+------------------------------------------------------------------+
+//| Create or update one box                                         |
+//+------------------------------------------------------------------+
+void UpsertBox(int tfIdx, datetime leftTime, double hi, double lo, datetime rightTime)
+{
+   if(rightTime <= leftTime)
+      rightTime = leftTime + PeriodSeconds(tfCtx[tfIdx].tf);
+
+   string tfPrefix = InpObjPrefix + tfCtx[tfIdx].tfTag + "_";
+   string boxName = tfPrefix + "box_" + IntegerToString((long)leftTime);
+   string midName = tfPrefix + "mid_" + IntegerToString((long)leftTime);
+   double mid = (hi + lo) / 2.0;
+   color  boxCol = tfCtx[tfIdx].tfColor;
+
+   // --- Existing box? ---
+   if(ObjectFind(0, boxName) >= 0) {
+      int n = ArraySize(tfCtx[tfIdx].boxes);
+      int found = -1;
+      for(int j = 0; j < n; j++) {
+         if(tfCtx[tfIdx].boxes[j].boxName == boxName) { found = j; break; }
+      }
+      if(found >= 0 && !tfCtx[tfIdx].boxes[found].live) return;
+
+      ObjectMove(0, boxName, 0, leftTime, hi);
+      ObjectMove(0, boxName, 1, rightTime, lo);
+      if(InpMidShow && ObjectFind(0, midName) >= 0) {
+         ObjectMove(0, midName, 0, leftTime, mid);
+         ObjectMove(0, midName, 1, rightTime, mid);
+      }
+      if(found >= 0) {
+         tfCtx[tfIdx].boxes[found].top = hi;
+         tfCtx[tfIdx].boxes[found].bot = lo;
+      }
+      return;
+   }
+
+   // --- New box: fade overlapping live boxes ---
+   int n = ArraySize(tfCtx[tfIdx].boxes);
+   for(int j = 0; j < n; j++) {
+      if(tfCtx[tfIdx].boxes[j].live) {
+         if(lo <= tfCtx[tfIdx].boxes[j].top && hi >= tfCtx[tfIdx].boxes[j].bot)
+            FadeTFBox(tfIdx, j);
+      }
+   }
+
+   // --- Create ---
+   if(ObjectCreate(0, boxName, OBJ_RECTANGLE, 0, leftTime, hi, rightTime, lo)) {
+      ObjectSetInteger(0, boxName, OBJPROP_COLOR, boxCol);
+      ObjectSetInteger(0, boxName, OBJPROP_BGCOLOR,
+                       BlendColor(boxCol, InpBoxFillTransp));
+      ObjectSetInteger(0, boxName, OBJPROP_FILL, true);
+      ObjectSetInteger(0, boxName, OBJPROP_BACK, true);
+      ObjectSetInteger(0, boxName, OBJPROP_WIDTH, 1);
+      ObjectSetInteger(0, boxName, OBJPROP_SELECTABLE, false);
+      ObjectSetInteger(0, boxName, OBJPROP_HIDDEN, true);
+   }
+
+   string storedMid = "";
+   if(InpMidShow) {
+      if(ObjectCreate(0, midName, OBJ_TREND, 0, leftTime, mid, rightTime, mid)) {
+         ObjectSetInteger(0, midName, OBJPROP_COLOR, boxCol);
+         ObjectSetInteger(0, midName, OBJPROP_STYLE, STYLE_DOT);
+         ObjectSetInteger(0, midName, OBJPROP_WIDTH, 1);
+         ObjectSetInteger(0, midName, OBJPROP_RAY_RIGHT, false);
+         ObjectSetInteger(0, midName, OBJPROP_RAY_LEFT, false);
+         ObjectSetInteger(0, midName, OBJPROP_SELECTABLE, false);
+         ObjectSetInteger(0, midName, OBJPROP_HIDDEN, true);
+      }
+      storedMid = midName;
+   }
+
+   int sz = ArraySize(tfCtx[tfIdx].boxes);
+   ArrayResize(tfCtx[tfIdx].boxes, sz + 1);
+   tfCtx[tfIdx].boxes[sz].boxName = boxName;
+   tfCtx[tfIdx].boxes[sz].midName = storedMid;
+   tfCtx[tfIdx].boxes[sz].top = hi;
+   tfCtx[tfIdx].boxes[sz].bot = lo;
+   tfCtx[tfIdx].boxes[sz].live = true;
+
+   while(ArraySize(tfCtx[tfIdx].boxes) > InpMaxBoxes)
+      RemoveTFBoxAtIndex(tfIdx, 0);
+}
+
+//+------------------------------------------------------------------+
+//| Extend live boxes for current bar / freeze if far                |
+//+------------------------------------------------------------------+
+void UpdateLiveBoxesOnTick(int tfIdx, double closeVal, datetime t)
+{
+   int n = ArraySize(tfCtx[tfIdx].boxes);
+   for(int j = 0; j < n; j++) {
+      if(!tfCtx[tfIdx].boxes[j].live) continue;
+      double top = tfCtx[tfIdx].boxes[j].top;
+      double bot = tfCtx[tfIdx].boxes[j].bot;
+      bool frozen = InpUseDist && ((closeVal - top > cmb_distance) ||
+                                   (bot - closeVal > cmb_distance));
+      if(frozen) {
+         FadeTFBox(tfIdx, j);
+      } else {
+         ObjectSetInteger(0, tfCtx[tfIdx].boxes[j].boxName, OBJPROP_TIME, 1, t);
+         if(tfCtx[tfIdx].boxes[j].midName != "")
+            ObjectSetInteger(0, tfCtx[tfIdx].boxes[j].midName, OBJPROP_TIME, 1, t);
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Compute up/down arrays (series order: 0 = newest)                |
+//+------------------------------------------------------------------+
+void ComputeUpDown(const double &high[], const double &low[], const double &close[],
+                   int total, double &up[], double &down[])
+{
+   ArrayResize(up, total);
+   ArrayResize(down, total);
+   ArraySetAsSeries(up, true);
+   ArraySetAsSeries(down, true);
+   if(total < InpSmoother + 2) return;
+
+   double ys1[], rk3[], rk4[], rk5[], rk6[];
+   ArrayResize(ys1, total);
+   ArrayResize(rk3, total);
+   ArrayResize(rk4, total);
+   ArrayResize(rk5, total);
+   ArrayResize(rk6, total);
+   ArraySetAsSeries(ys1, true);
+   ArraySetAsSeries(rk3, true);
+   ArraySetAsSeries(rk4, true);
+   ArraySetAsSeries(rk5, true);
+   ArraySetAsSeries(rk6, true);
+
+   int period = InpSmoother;
+   if(period < 1) period = 1;
+
+   for(int i = 0; i < total; i++)
+      ys1[i] = (high[i] + low[i] + close[i] * 2.0) / 4.0;
+
+   double alpha = 2.0 / (period + 1.0);
+   int firstValid = total - period;
+
+   double sum = 0;
+   for(int k = 0; k < period; k++) sum += ys1[total - 1 - k];
+   rk3[firstValid] = sum / period;
+   for(int i = firstValid - 1; i >= 0; i--)
+      rk3[i] = alpha * ys1[i] + (1.0 - alpha) * rk3[i + 1];
+
+   for(int i = firstValid; i >= 0; i--) {
+      double s = 0;
+      for(int k = 0; k < period; k++) s += ys1[i + k];
+      double m = s / period;
+      double q = 0;
+      for(int k = 0; k < period; k++) {
+         double d = ys1[i + k] - m;
+         q += d * d;
+      }
+      rk4[i] = MathSqrt(q / period);
+   }
+
+   for(int i = firstValid; i >= 0; i--)
+      rk5[i] = (rk4[i] != 0) ? (ys1[i] - rk3[i]) * 200.0 / rk4[i] : 0;
+
+   sum = 0;
+   for(int k = 0; k < period; k++) sum += rk5[total - 1 - k];
+   rk6[firstValid] = sum / period;
+   for(int i = firstValid - 1; i >= 0; i--)
+      rk6[i] = alpha * rk5[i] + (1.0 - alpha) * rk6[i + 1];
+
+   sum = 0;
+   for(int k = 0; k < period; k++) sum += rk6[total - 1 - k];
+   up[firstValid] = sum / period;
+   for(int i = firstValid - 1; i >= 0; i--)
+      up[i] = alpha * rk6[i] + (1.0 - alpha) * up[i + 1];
+
+   sum = 0;
+   for(int k = 0; k < period; k++) sum += up[total - 1 - k];
+   down[firstValid] = sum / period;
+   for(int i = firstValid - 1; i >= 0; i--)
+      down[i] = alpha * up[i] + (1.0 - alpha) * down[i + 1];
+
+   for(int i = total - 1; i > firstValid; i--) {
+      rk3[i] = rk4[i] = rk5[i] = rk6[i] = 0;
+      up[i] = down[i] = 0;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Full scan for one TF: cluster detection + box creation/update    |
+//+------------------------------------------------------------------+
+void FullScanTF(int tfIdx)
+{
+   ENUM_TIMEFRAMES tf = tfCtx[tfIdx].tf;
+
+   int totalBars = Bars(_Symbol, tf);
+   if(totalBars < InpSmoother + 5) return;
+
+   MqlRates rates[];
+   ArraySetAsSeries(rates, true);
+   int copied = CopyRates(_Symbol, tf, 0, totalBars, rates);
+   if(copied < InpSmoother + 5) return;
+
+   double h[], l[], c[];
+   ArrayResize(h, copied); ArrayResize(l, copied); ArrayResize(c, copied);
+   ArraySetAsSeries(h, true); ArraySetAsSeries(l, true); ArraySetAsSeries(c, true);
+   for(int i = 0; i < copied; i++) {
+      h[i] = rates[i].high;
+      l[i] = rates[i].low;
+      c[i] = rates[i].close;
+   }
+
+   double up[], down[];
+   ComputeUpDown(h, l, c, copied, up, down);
+
+   // Reset cluster (fresh scan)
+   tfCtx[tfIdx].inCluster = false;
+   tfCtx[tfIdx].startTime = 0;
+
+   // Scan oldest → newest
+   for(int i = copied - 1; i >= 0; i--) {
+      bool hasShape = (up[i] > InpOB) || (down[i] < InpOS);
+      if(hasShape) {
+         if(!tfCtx[tfIdx].inCluster) {
+            tfCtx[tfIdx].inCluster = true;
+            tfCtx[tfIdx].startTime = rates[i].time;
+            tfCtx[tfIdx].hi = rates[i].high;
+            tfCtx[tfIdx].lo = rates[i].low;
+         } else {
+            tfCtx[tfIdx].hi = MathMax(tfCtx[tfIdx].hi, rates[i].high);
+            tfCtx[tfIdx].lo = MathMin(tfCtx[tfIdx].lo, rates[i].low);
+         }
+      } else if(tfCtx[tfIdx].inCluster) {
+         // Finalize: right edge = this no-shape bar's time
+         UpsertBox(tfIdx, tfCtx[tfIdx].startTime,
+                   tfCtx[tfIdx].hi, tfCtx[tfIdx].lo, rates[i].time);
+         tfCtx[tfIdx].inCluster = false;
+      }
+      // Extend/freeze live boxes for this bar
+      UpdateLiveBoxesOnTick(tfIdx, rates[i].close, rates[i].time);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Entry point for one TF: full scan on new bar, tick-update otherwise
+//+------------------------------------------------------------------+
+void ProcessTimeframeTF(int tfIdx)
+{
+   if(!tfCtx[tfIdx].enabled || !InpShowBox) return;
+
+   MqlRates firstBar[];
+   ArraySetAsSeries(firstBar, true);
+   if(CopyRates(_Symbol, tfCtx[tfIdx].tf, 0, 1, firstBar) < 1) return;
+
+   datetime currentBarTime = firstBar[0].time;
+   double   currentClose   = firstBar[0].close;
+
+   if(currentBarTime == lastBarTimeTF[tfIdx]) {
+      UpdateLiveBoxesOnTick(tfIdx, currentClose, currentBarTime);
+      return;
+   }
+   lastBarTimeTF[tfIdx] = currentBarTime;
+
+   FullScanTF(tfIdx);
+}
+
+//+------------------------------------------------------------------+
+//| Shapes (current chart TF only)                                   |
+//+------------------------------------------------------------------+
+void DrawShapeIfNeeded(datetime t, double hi, double lo, int barIdx)
+{
+   bool upShape   = (upArr[barIdx]   > InpOB);
+   bool downShape = (downArr[barIdx] < InpOS);
+
+   if(upShape) {
+      string nm = InpObjPrefix + "sup_" + IntegerToString((long)t);
+      if(ObjectFind(0, nm) < 0) {
+         if(ObjectCreate(0, nm, OBJ_ARROW, 0, t, hi)) {
+            ObjectSetInteger(0, nm, OBJPROP_ARROWCODE, 251);
+            ObjectSetInteger(0, nm, OBJPROP_COLOR, clrCyan);
+            ObjectSetInteger(0, nm, OBJPROP_ANCHOR, ANCHOR_BOTTOM);
+            ObjectSetInteger(0, nm, OBJPROP_WIDTH, 1);
+            ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
+            ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+         }
+      }
+   }
+   if(downShape) {
+      string nm = InpObjPrefix + "sdn_" + IntegerToString((long)t);
+      if(ObjectFind(0, nm) < 0) {
+         if(ObjectCreate(0, nm, OBJ_ARROW, 0, t, lo)) {
+            ObjectSetInteger(0, nm, OBJPROP_ARROWCODE, 251);
+            ObjectSetInteger(0, nm, OBJPROP_COLOR, clrCyan);
+            ObjectSetInteger(0, nm, OBJPROP_ANCHOR, ANCHOR_TOP);
+            ObjectSetInteger(0, nm, OBJPROP_WIDTH, 1);
+            ObjectSetInteger(0, nm, OBJPROP_SELECTABLE, false);
+            ObjectSetInteger(0, nm, OBJPROP_HIDDEN, true);
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+int OnCalculate(const int rates_total,
+                const int prev_calculated,
+                const datetime &time[],
+                const double &open[],
+                const double &high[],
+                const double &low[],
+                const double &close[],
+                const long &tick_volume[],
+                const long &volume[],
+                const int &spread[])
+{
+   if(rates_total < InpSmoother + 5) return 0;
+
+   ArraySetAsSeries(time, true);
+   ArraySetAsSeries(open, true);
+   ArraySetAsSeries(high, true);
+   ArraySetAsSeries(low, true);
+   ArraySetAsSeries(close, true);
+
+   ComputeUpDown(high, low, close, rates_total, upArr, downArr);
+
+   for(int i = 0; i < rates_total; i++) {
+      if(InpColorCandles) {
+         CandleOpen[i]  = open[i];
+         CandleHigh[i]  = high[i];
+         CandleLow[i]   = low[i];
+         CandleClose[i] = close[i];
+         CandleColor[i] = (upArr[i] > downArr[i]) ? 0 : 1;
+      } else {
+         CandleOpen[i]  = EMPTY_VALUE;
+         CandleHigh[i]  = EMPTY_VALUE;
+         CandleLow[i]   = EMPTY_VALUE;
+         CandleClose[i] = EMPTY_VALUE;
+         CandleColor[i] = 0;
+      }
+   }
+
+   if(InpShowShapes) {
+      if(prev_calculated == rates_total && rates_total > 0) {
+         ObjectDelete(0, InpObjPrefix + "sup_" + IntegerToString((long)time[0]));
+         ObjectDelete(0, InpObjPrefix + "sdn_" + IntegerToString((long)time[0]));
+         DrawShapeIfNeeded(time[0], high[0], low[0], 0);
+      } else {
+         int startBar = MathMax(0, rates_total - prev_calculated - 1);
+         for(int i = startBar; i >= 0; i--) {
+            DrawShapeIfNeeded(time[i], high[i], low[i], i);
+         }
+      }
+   }
+
+   for(int i = 0; i < tfCount; i++)
+      ProcessTimeframeTF(i);
+
+   return rates_total;
+}
+//+------------------------------------------------------------------+

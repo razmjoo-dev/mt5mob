@@ -1,0 +1,6 @@
+{
+  "name": "MT5 Terminal",
+  "description": "High-speed MetaTrader 5 bridge terminal featuring TradeCanvas charting, multi-timeframe analysis (M1/M3/M5/M30), custom indicators, and live order execution.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
